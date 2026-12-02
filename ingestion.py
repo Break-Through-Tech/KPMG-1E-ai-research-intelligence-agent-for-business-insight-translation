@@ -3,8 +3,8 @@
 Each run downloads new arXiv papers into a temporary folder, then handles one paper at a time:
 chunk it, embed and upsert the chunks to Pinecone, and finally archive the PDF to Blob Storage.
 The function app's disk is small and wiped between runs, so each PDF is deleted once handled.
-Archiving runs last so a PDF in Blob Storage means the paper was fully ingested; a paper that
-fails part-way is retried on the next run.
+Retry records in Blob Storage keep failed paper IDs available for later runs, independent of the
+recent-submission query.
 
 Archive-only mode (ARCHIVE_ONLY=1 on the function app) skips chunking and indexing and writes
 to staging/ instead of papers/, so PDFs can pile up in Blob Storage before those steps exist
@@ -16,6 +16,7 @@ import tempfile
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from urllib.parse import quote, unquote
 
 import arxiv
 from azure.storage.blob import BlobServiceClient
@@ -36,15 +37,85 @@ def _blob_names(paper_id: str, archive_only: bool) -> tuple[str, str]:
     return f"papers/{paper_id}.pdf", f"meta/{paper_id}.json"
 
 
-def fetch_new_papers(work_dir: Path, days: int, max_results: int, archive_only: bool = False) -> list[dict]:
-    """Download papers submitted in the last `days` days that aren't ingested yet into `work_dir`.
+def _retry_blob_name(paper_id: str) -> str:
+    return f"retries/{quote(paper_id, safe='')}.json"
+
+
+def _pending_retry_ids(container) -> list[str]:
+    prefix = "retries/"
+    suffix = ".json"
+    return sorted(
+        unquote(blob.name[len(prefix):-len(suffix)])
+        for blob in container.list_blobs(name_starts_with=prefix)
+        if blob.name.startswith(prefix) and blob.name.endswith(suffix)
+    )
+
+
+def _mark_for_retry(container, paper_id: str, error: str = "") -> None:
+    record = {
+        "paper_id": paper_id,
+        "updated_at": datetime.now(timezone.utc).isoformat(),
+        "last_error": error,
+    }
+    container.upload_blob(_retry_blob_name(paper_id), json.dumps(record), overwrite=True)
+
+
+def _clear_retry(container, paper_id: str) -> None:
+    blob = container.get_blob_client(_retry_blob_name(paper_id))
+    if blob.exists():
+        blob.delete_blob()
+
+
+def _download_result(result, work_dir: Path, container, failures: list[str]) -> dict | None:
+    short_id = result.get_short_id()
+    paper_id, version = short_id.rsplit("v", 1)
+
+    try:
+        _mark_for_retry(container, paper_id)
+    except Exception:
+        logging.exception("could not register retry for %s", short_id)
+        failures.append(paper_id)
+        return None
+
+    path = work_dir / fetch_arxiv.safe_filename(result)
+    try:
+        fetch_arxiv.download_pdf(result.pdf_url, path)
+    except Exception as exc:
+        path.unlink(missing_ok=True)
+        logging.exception("download failed for %s", short_id)
+        failures.append(paper_id)
+        try:
+            _mark_for_retry(container, paper_id, str(exc))
+        except Exception:
+            logging.exception("could not update retry record for %s", short_id)
+        return None
+    return {
+        "paper_id": paper_id,
+        "version": version,
+        "title": " ".join(result.title.split()),
+        "abstract": " ".join(result.summary.split()),
+        "authors": [a.name for a in result.authors],
+        "categories": result.categories,
+        "published": result.published.isoformat(),
+        "pdf_url": result.pdf_url,
+        "pdf_path": str(path),
+    }
+
+
+def fetch_new_papers(work_dir: Path, days: int, max_results: int, archive_only: bool = False,
+                     failures: list[str] | None = None, retried: list[str] | None = None) -> list[dict]:
+    """Download recent un-ingested papers and queued retries into `work_dir`.
 
     "Already ingested" = papers/{paper_id}.pdf exists in Blob Storage (the local data/ folder
     doesn't exist in Azure). In archive-only mode staging/{paper_id}.pdf also counts, so staged
-    papers aren't downloaded again every day. Returns one fetch_arxiv.py metadata record per
-    paper, plus "pdf_path" pointing at the downloaded file.
+    papers aren't downloaded again every day. Queued papers are looked up by arXiv ID, regardless
+    of submission date. Returns one metadata record per downloaded paper, plus its "pdf_path".
     """
     container = _container()
+    failures = failures if failures is not None else []
+    pending = _pending_retry_ids(container)
+    if retried is not None:
+        retried.extend(pending)
     end = datetime.now(timezone.utc)
     query = fetch_arxiv.build_query("cs.AI", end - timedelta(days=days), end, [])
     client = arxiv.Client(page_size=100, delay_seconds=3, num_retries=3)
@@ -55,31 +126,38 @@ def fetch_new_papers(work_dir: Path, days: int, max_results: int, archive_only: 
         sort_order=arxiv.SortOrder.Descending,
     )
     papers = []
+    recent_attempted_ids = set()
     for result in client.results(search):
         short_id = result.get_short_id()
-        paper_id, version = short_id.rsplit("v", 1)
+        paper_id = short_id.rsplit("v", 1)[0]
         done = [f"papers/{paper_id}.pdf"] + ([f"staging/{paper_id}.pdf"] if archive_only else [])
         if any(container.get_blob_client(name).exists() for name in done):
             continue
-        path = work_dir / fetch_arxiv.safe_filename(result)
+        recent_attempted_ids.add(paper_id)
+        paper = _download_result(result, work_dir, container, failures)
+        if paper:
+            papers.append(paper)
+
+    retry_ids = [paper_id for paper_id in pending if paper_id not in recent_attempted_ids]
+    for offset in range(0, len(retry_ids), 50):
+        batch = retry_ids[offset:offset + 50]
+        found = set()
         try:
-            fetch_arxiv.download_pdf(result.pdf_url, path)
+            retry_search = arxiv.Search(id_list=batch)
+            for result in client.results(retry_search):
+                paper_id = result.get_short_id().rsplit("v", 1)[0]
+                found.add(paper_id)
+                paper = _download_result(result, work_dir, container, failures)
+                if paper:
+                    papers.append(paper)
         except Exception:
-            # Drop any partial file; the paper has no blob yet so the next run retries it.
-            path.unlink(missing_ok=True)
-            logging.exception("download failed for %s", short_id)
-            continue
-        papers.append({
-            "paper_id": paper_id,
-            "version": version,
-            "title": " ".join(result.title.split()),
-            "abstract": " ".join(result.summary.split()),
-            "authors": [a.name for a in result.authors],
-            "categories": result.categories,
-            "published": result.published.isoformat(),
-            "pdf_url": result.pdf_url,
-            "pdf_path": str(path),
-        })
+            logging.exception("failed to retrieve queued papers by arXiv ID")
+            failures.extend(paper_id for paper_id in batch
+                            if paper_id not in found and paper_id not in failures)
+        missing = set(batch) - found
+        if missing:
+            logging.error("queued papers were not returned by arXiv: %s", sorted(missing))
+            failures.extend(paper_id for paper_id in sorted(missing) if paper_id not in failures)
     return papers
 
 
@@ -218,22 +296,34 @@ def check_run(summary: dict, today: datetime | None = None) -> None:
 
 def run_ingestion(days: int = 2, max_results: int = 50, archive_only: bool = False) -> dict:
     start = time.perf_counter()
-    summary = {"fetched": 0, "ingested": 0, "chunks": 0, "failed": [], "archive_only": archive_only}
+    summary = {"fetched": 0, "retried": 0, "ingested": 0, "chunks": 0,
+               "failed": [], "archive_only": archive_only}
     with tempfile.TemporaryDirectory(prefix="ingest-") as tmp:
-        papers = fetch_new_papers(Path(tmp), days, max_results, archive_only)
+        fetch_failures = []
+        retried = []
+        papers = fetch_new_papers(Path(tmp), days, max_results, archive_only,
+                                  failures=fetch_failures, retried=retried)
         summary["fetched"] = len(papers)
+        summary["retried"] = len(set(retried))
+        summary["failed"].extend(fetch_failures)
         for paper in papers:
             chunks = []
             try:
+                _mark_for_retry(_container(), paper["paper_id"])
                 if not archive_only:
                     chunks = chunk_paper(paper)
                     index_chunks(paper, chunks)
                 archive_paper(paper, archive_only)
+                _clear_retry(_container(), paper["paper_id"])
             except NotImplementedError:
                 raise
-            except Exception:
+            except Exception as exc:
                 logging.exception("ingestion failed for %s", paper["paper_id"])
                 summary["failed"].append(paper["paper_id"])
+                try:
+                    _mark_for_retry(_container(), paper["paper_id"], str(exc))
+                except Exception:
+                    logging.exception("could not persist retry record for %s", paper["paper_id"])
                 continue
             finally:
                 Path(paper["pdf_path"]).unlink(missing_ok=True)

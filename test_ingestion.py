@@ -1,9 +1,11 @@
 """Offline tests for the cloud ingestion steps (no Azure, Pinecone or network). Run: python -m unittest test_ingestion"""
+import json
 import sys
 import types
 import unittest
 from datetime import datetime, timezone
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest import mock
 
 import ingestion
@@ -15,6 +17,37 @@ PAPER = {
     "pdf_url": "https://arxiv.org/pdf/2608.20316v1",
 }
 MON, TUE = datetime(2026, 11, 9, tzinfo=timezone.utc), datetime(2026, 11, 10, tzinfo=timezone.utc)
+
+
+class MemoryBlobClient:
+    def __init__(self, container, name):
+        self.container = container
+        self.name = name
+
+    def exists(self):
+        return self.name in self.container.blobs
+
+    def delete_blob(self):
+        self.container.blobs.pop(self.name, None)
+
+
+class MemoryContainer:
+    def __init__(self):
+        self.blobs = {}
+
+    def get_blob_client(self, name):
+        return MemoryBlobClient(self, name)
+
+    def list_blobs(self, name_starts_with=""):
+        return [types.SimpleNamespace(name=name) for name in self.blobs
+                if name.startswith(name_starts_with)]
+
+    def upload_blob(self, name, data, overwrite=False):
+        if hasattr(data, "read"):
+            data = data.read()
+        if isinstance(data, bytes):
+            data = data.decode("utf-8", errors="replace")
+        self.blobs[name] = data
 
 
 def summary(**kw):
@@ -42,6 +75,78 @@ class ChunkPaper(unittest.TestCase):
                 ingestion.chunk_paper({**PAPER, "abstract": "", "pdf_path": "x.pdf"})
 
 
+class RetryQueue(unittest.TestCase):
+    def test_fetches_queued_paper_by_id_outside_recent_query(self):
+        container = MemoryContainer()
+        old_id = "hep-th/9901001"
+        container.upload_blob(ingestion._retry_blob_name(old_id), "{}")
+        result = types.SimpleNamespace(
+            get_short_id=lambda: f"{old_id}v1",
+            pdf_url="https://arxiv.org/pdf/hep-th/9901001v1",
+            title="Old paper",
+            summary="Abstract text",
+            authors=[types.SimpleNamespace(name="Author")],
+            categories=["cs.AI"],
+            published=datetime(1999, 1, 1, tzinfo=timezone.utc),
+        )
+
+        class FakeClient:
+            def results(self, search):
+                return [result] if search.id_list else []
+
+        searches = []
+        make_search = lambda *args, **kwargs: (
+            searches.append(kwargs.get("id_list")) or types.SimpleNamespace(id_list=kwargs.get("id_list"))
+        )
+        with TemporaryDirectory() as work_dir, \
+                mock.patch.object(ingestion, "_container", return_value=container), \
+                mock.patch.object(ingestion.arxiv, "Client", return_value=FakeClient()), \
+                mock.patch.object(ingestion.arxiv, "Search", side_effect=make_search), \
+                mock.patch.object(ingestion.fetch_arxiv, "safe_filename", return_value="old.pdf"), \
+                mock.patch.object(ingestion.fetch_arxiv, "download_pdf",
+                                  side_effect=lambda url, path: Path(path).write_bytes(b"pdf")):
+            papers = ingestion.fetch_new_papers(Path(work_dir), 2, 50)
+            downloaded = Path(papers[0]["pdf_path"]).is_file()
+
+        self.assertEqual([paper["paper_id"] for paper in papers], [old_id])
+        self.assertIn([old_id], searches)
+        self.assertTrue(downloaded)
+
+    def test_processing_failure_keeps_retry_record(self):
+        container = MemoryContainer()
+
+        def fake_fetch(work_dir, days, max_results, archive_only=False, failures=None, retried=None):
+            path = work_dir / "paper.pdf"
+            path.write_bytes(b"pdf")
+            return [{**PAPER, "pdf_path": str(path)}]
+
+        with mock.patch.object(ingestion, "_container", return_value=container), \
+                mock.patch.object(ingestion, "fetch_new_papers", side_effect=fake_fetch), \
+                mock.patch.object(ingestion, "chunk_paper", side_effect=ValueError("bad PDF")):
+            result = ingestion.run_ingestion()
+
+        self.assertEqual(result["failed"], [PAPER["paper_id"]])
+        retry = json.loads(container.blobs[ingestion._retry_blob_name(PAPER["paper_id"])])
+        self.assertEqual(retry["paper_id"], PAPER["paper_id"])
+        self.assertIn("bad PDF", retry["last_error"])
+
+    def test_successful_processing_clears_retry_record(self):
+        container = MemoryContainer()
+
+        def fake_fetch(work_dir, days, max_results, archive_only=False, failures=None, retried=None):
+            path = work_dir / "paper.pdf"
+            path.write_bytes(b"pdf")
+            return [{**PAPER, "pdf_path": str(path)}]
+
+        with mock.patch.object(ingestion, "_container", return_value=container), \
+                mock.patch.object(ingestion, "fetch_new_papers", side_effect=fake_fetch), \
+                mock.patch.object(ingestion, "chunk_paper", return_value=[]):
+            result = ingestion.run_ingestion()
+
+        self.assertEqual(result["ingested"], 1)
+        self.assertNotIn(ingestion._retry_blob_name(PAPER["paper_id"]), container.blobs)
+
+
 class IndexChunks(unittest.TestCase):
     def test_upserts_what_retrieve_reads(self):
         chunks = [{"chunk_id": f"p_s00_c0{i}", "section_label": "Intro", "chunk_text": f"text {i}",
@@ -67,7 +172,7 @@ class EndToEnd(unittest.TestCase):
     def test_run_ingestion_indexes_then_archives(self):
         pid = PDF.name.split("v")[0]
 
-        def fake_fetch(work_dir, days, max_results, archive_only=False):
+        def fake_fetch(work_dir, days, max_results, archive_only=False, failures=None, retried=None):
             path = Path(work_dir) / f"{pid}v1_Sample.pdf"
             path.write_bytes(PDF.read_bytes())
             return [{**PAPER, "paper_id": pid, "pdf_path": str(path)}]
