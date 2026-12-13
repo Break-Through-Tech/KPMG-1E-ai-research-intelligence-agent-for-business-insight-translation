@@ -15,8 +15,6 @@ A retrieval-augmented, multi-agent system that reads new AI research from arXiv 
 | Saad Amin | Virginia Tech | @saadcoder28 | Streamlit demo app (Ask, Fetch papers and Evaluation tabs), arXiv metadata backfill for source cards, final presentation and README |
 | Amanda Gantugs | California State University, Long Beach | @AmandaG421 | Prototype notebook and prompt engineering experiments |
 | Sadia Mohd Doha | Columbia University | @sadiamohddoha | Final presentation and project documentation |
-| Jenna Hunte | Break Through Tech | @jehunte | AI Studio Coach, Break Through Tech |
-| AJ Jeter | KPMG | @ajeter-challengeadvisor | Challenge Advisor, KPMG |
 
 ---
 
