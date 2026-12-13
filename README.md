@@ -321,6 +321,5 @@ This project was created for educational purposes as part of Break Through Tech 
 Thank you to:
 
 - **AJ Jeter (Agnieszka Jeter)** and the **KPMG Trusted AI team** for sponsoring the project and providing business context.
-- **Abhinav Raghunathan**, KPMG AI + Data Labs, for project guidance, evaluation support and domain expertise.
-- **Jenna Hunte**, our AI Studio Coach, for guiding us all semester.
+- **Jenna Hunte**, our AI Studio Coach, for guiding us all semester and helping us in every steo.
 - **Break Through Tech AI Studio** leadership, teaching assistants and program staff for mentorship and support.
